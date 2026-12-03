@@ -82,6 +82,69 @@ def make_chat_example(
     return record
 
 
+def _load_medal_from_hf_zip(
+    split: str = "train",
+    max_samples: Optional[int] = 10000,
+    seed: int = 42,
+) -> List[Dict[str, Any]]:
+    """Fallback loader for MeDAL via huggingface_hub when datasets>=4 blocks scripts."""
+    import io
+    import zipfile
+    from huggingface_hub import hf_hub_download
+
+    split_map = {"train": "train.csv", "test": "test.csv", "validation": "valid.csv", "val": "valid.csv"}
+    csv_name = split_map.get(split, f"{split}.csv")
+    logger.info("Downloading McGill-NLP/medal data/pretrain_subset.zip via huggingface_hub...")
+    zip_path = hf_hub_download(
+        repo_id="McGill-NLP/medal",
+        filename="data/pretrain_subset.zip",
+        repo_type="dataset",
+    )
+
+    pool_limit = (max_samples * 5) if max_samples is not None else None
+    records: List[Dict[str, Any]] = []
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        # Match either 'train.csv' or 'pretrain_subset/train.csv'
+        candidates = [n for n in zf.namelist() if n.endswith(csv_name)]
+        if not candidates:
+            raise FileNotFoundError(f"{csv_name} not found inside {zip_path}")
+        with zf.open(candidates[0], "r") as raw_f:
+            reader = csv.reader(io.TextIOWrapper(raw_f, encoding="utf-8", errors="replace"))
+            next(reader, None)  # skip header
+            for row in reader:
+                if len(row) < 4:
+                    continue
+                text = row[1].strip()
+                expansion = row[3].strip()
+                if not text or not expansion:
+                    continue
+                abbr = ""
+                try:
+                    loc = int(row[2])
+                    tokens = text.split()
+                    if 0 <= loc < len(tokens):
+                        abbr = tokens[loc]
+                except ValueError:
+                    pass
+                records.append(
+                    {
+                        "sentence": text,
+                        "abbreviation": abbr,
+                        "expansion": expansion,
+                        "source": "medal",
+                    }
+                )
+                if pool_limit is not None and len(records) >= pool_limit:
+                    break
+
+    rng = random.Random(seed)
+    rng.shuffle(records)
+    if max_samples is not None:
+        records = records[:max_samples]
+    logger.info("Loaded %d MeDAL records (%s) from pretrain_subset.zip.", len(records), split)
+    return records
+
+
 def load_medal(
     split: str = "train",
     max_samples: Optional[int] = 10000,
@@ -90,15 +153,20 @@ def load_medal(
     """Load MeDAL abbreviation disambiguation examples from HuggingFace."""
     datasets = _require_datasets()
     logger.info("Loading McGill-NLP/medal (split=%s)...", split)
-    ds = datasets.load_dataset("McGill-NLP/medal", split=split)
+    try:
+        ds = datasets.load_dataset("McGill-NLP/medal", split=split)
+    except RuntimeError as exc:
+        if "Dataset scripts are no longer supported" in str(exc):
+            return _load_medal_from_hf_zip(split=split, max_samples=max_samples, seed=seed)
+        raise
     if max_samples is not None and len(ds) > max_samples:
         ds = ds.shuffle(seed=seed).select(range(max_samples))
 
     records: List[Dict[str, Any]] = []
     for row in ds:
-        text = str(row.get("TEXT", "")).strip()
-        labels = row.get("LABEL", [])
-        locations = row.get("LOCATION", [])
+        text = str(row.get("TEXT", row.get("text", ""))).strip()
+        labels = row.get("LABEL", row.get("label", []))
+        locations = row.get("LOCATION", row.get("location", []))
         if not text or not labels:
             continue
         expansion = str(labels[0]).strip() if isinstance(labels, list) else str(labels).strip()
