@@ -259,15 +259,23 @@ def generate_rewrite(
     source_text: str,
     language: str,
     max_new_tokens: int = 384,
+    max_input_tokens: int = 1024,
 ) -> str:
     """Generate a single discharge rewrite using the teacher model."""
     import torch  # type: ignore
 
-    messages = build_teacher_messages(source_text, language)
+    # Guard against multi-page MTSamples notes exhausting T4 KV-cache memory
+    clipped_source = source_text[:2400]
+    messages = build_teacher_messages(clipped_source, language)
     prompt = tokenizer.apply_chat_template(
         messages, tokenize=False, add_generation_prompt=True
     )
-    inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
+    inputs = tokenizer(
+        prompt,
+        return_tensors="pt",
+        truncation=True,
+        max_length=max_input_tokens,
+    ).to(model.device)
     with torch.no_grad():
         output_ids = model.generate(
             **inputs,
@@ -304,13 +312,21 @@ def distill_dataset(
             continue
 
         for lang in languages:
-            rewrite = generate_rewrite(
-                model=model,
-                tokenizer=tokenizer,
-                source_text=source_text,
-                language=lang,
-                max_new_tokens=max_new_tokens,
-            )
+            try:
+                rewrite = generate_rewrite(
+                    model=model,
+                    tokenizer=tokenizer,
+                    source_text=source_text,
+                    language=lang,
+                    max_new_tokens=max_new_tokens,
+                )
+            except RuntimeError as exc:
+                if "out of memory" in str(exc).lower():
+                    import torch  # type: ignore
+                    logger.warning("CUDA OOM on sample %s (%s); skipping.", idx, lang)
+                    torch.cuda.empty_cache()
+                    continue
+                raise
             check = verify_clinical_fidelity(source_text, rewrite)
             out_rec = {
                 "id": rec.get("id", idx),
